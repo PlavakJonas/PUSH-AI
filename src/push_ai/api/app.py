@@ -52,6 +52,7 @@ class ConfigUpdateRequest(BaseModel):
     strategy_selection_mode: str | None = None
     max_active_strategies: int | None = Field(default=None, ge=1)
     hybrid_model_enabled: bool | None = None
+    neural_network_enabled: bool | None = None
     max_confidence_cap: float | None = Field(default=None, ge=0.5, le=0.99)
     dataset_path: str | None = None
     dataset_recording: bool | None = None
@@ -186,9 +187,11 @@ def create_app(engine: RouletteEngine | None = None) -> FastAPI:
             "strategy_selection_mode": state["strategy_selection_mode"],
             "max_active_strategies": state["max_active_strategies"],
             "hybrid_model_enabled": state["hybrid_model_enabled"],
+            "neural_network_enabled": state["neural_network_enabled"],
             "max_confidence_cap": state["max_confidence_cap"],
             "dataset": state["dataset"],
             "risk_policy": state["risk_policy"],
+            "neural_network": state["neural_network"],
         }
 
     @app.post("/v1/config")
@@ -203,6 +206,7 @@ def create_app(engine: RouletteEngine | None = None) -> FastAPI:
                 strategy_selection_mode=payload.strategy_selection_mode,
                 max_active_strategies=payload.max_active_strategies,
                 hybrid_model_enabled=payload.hybrid_model_enabled,
+                neural_network_enabled=payload.neural_network_enabled,
                 max_confidence_cap=payload.max_confidence_cap,
                 dataset_path=payload.dataset_path,
                 dataset_recording=payload.dataset_recording,

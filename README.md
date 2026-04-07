@@ -23,9 +23,10 @@ Importante: roleta continua sendo um jogo aleatorio com vantagem da casa. O PUSH
 10. Exportacao de metricas em Prometheus, JSON e CSV.
 11. Sistema de plugins para estrategias externas.
 12. Suporte a roleta europeia e americana.
-13. Meta-selecao adaptativa de estrategias por mesa.
-14. Modo laboratorio para testar thresholds, cobertura e pesos.
-15. Guardrails como cap de confianca, logs de decisao e avisos de risco.
+13. Rede neural leve e online por estrategia, persistida por perfil de mesa.
+14. Meta-selecao adaptativa de estrategias por mesa.
+15. Modo laboratorio para testar thresholds, cobertura e pesos.
+16. Guardrails como cap de confianca, logs de decisao e avisos de risco.
 
 ## Instalacao
 
@@ -48,7 +49,7 @@ engine.seed([32, 15, 19, 4, 21, 2, 25, 17, 34, 6])
 report = engine.analyze_current(minimum_confidence=0.55)
 
 for item in report.recommendations:
-    print(item.strategy, item.label, item.confidence)
+    print(item.strategy, item.label, item.confidence, item.neural_score)
 ```
 
 ## CLI

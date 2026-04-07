@@ -469,6 +469,13 @@ def render_dashboard_html() -> str:
               </select>
             </label>
             <label>
+              Neural network
+              <select id="neuralNetworkEnabled">
+                <option value="true">Enabled</option>
+                <option value="false">Disabled</option>
+              </select>
+            </label>
+            <label>
               Dataset path
               <input id="datasetPath" placeholder=".push_ai/datasets/table.jsonl" />
             </label>
@@ -495,6 +502,12 @@ def render_dashboard_html() -> str:
           <div class="eyebrow">Performance</div>
           <h2>Latency trace</h2>
           <p id="latencyTrace" class="mono" style="margin-top: 12px;"></p>
+        </section>
+
+        <section class="panel">
+          <div class="eyebrow">Neural core</div>
+          <h2>Online neural network</h2>
+          <div id="neuralPanel" style="margin-top: 12px;"></div>
         </section>
 
         <section class="panel">
@@ -603,6 +616,7 @@ def render_dashboard_html() -> str:
         { label: "Top hit rate", value: pct(metrics.quality.top_prediction_hit_rate) },
         { label: "Promotion score", value: latestPromotion ? score(latestPromotion.score) : "N/A" },
         { label: "Promotion gate", value: latestPromotion ? titleCase(latestPromotion.decision) : "No data" },
+        { label: "Neural net", value: metrics.neural.enabled ? "Enabled" : "Disabled" },
         { label: "Analyses", value: metrics.performance.analysis_count }
       ];
 
@@ -758,6 +772,52 @@ def render_dashboard_html() -> str:
       `).join("") || `<tr><td colspan="5" class="empty-state">No benchmark data yet.</td></tr>`;
     }
 
+    function renderNeuralPanel(neural) {
+      const topStrategies = (neural.strategies || []).slice(0, 5);
+      document.getElementById("neuralPanel").innerHTML = `
+        <div class="promotion-stats">
+          <div class="mini-card">
+            <div class="label">Status</div>
+            <div class="value" style="font-size:22px;">${neural.enabled ? "Online" : "Standby"}</div>
+          </div>
+          <div class="mini-card">
+            <div class="label">Blend ratio</div>
+            <div class="value" style="font-size:22px;">${score(neural.blend_ratio * 100)}</div>
+          </div>
+          <div class="mini-card">
+            <div class="label">Training steps</div>
+            <div class="value" style="font-size:22px;">${neural.total_training_steps}</div>
+          </div>
+          <div class="mini-card">
+            <div class="label">Trained strategies</div>
+            <div class="value" style="font-size:22px;">${neural.trained_strategies}</div>
+          </div>
+        </div>
+        <div style="overflow:auto; margin-top: 14px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Strategy</th>
+                <th>Steps</th>
+                <th>Last prediction</th>
+                <th>Last loss</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${(topStrategies.map(row => `
+                <tr>
+                  <td>${row.strategy}</td>
+                  <td>${row.training_steps}</td>
+                  <td>${row.last_prediction}</td>
+                  <td>${row.last_loss}</td>
+                </tr>
+              `).join("")) || `<tr><td colspan="4" class="empty-state">No neural network state yet.</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
     function renderProfiles(profiles) {
       document.getElementById("profilesList").innerHTML = profiles.map(profile => `
         <article class="card" style="padding:14px;">
@@ -787,6 +847,7 @@ def render_dashboard_html() -> str:
         renderDistribution(metrics.distribution);
         renderStreaks(metrics.streaks);
         renderBenchmark(metrics.benchmark);
+        renderNeuralPanel(metrics.neural);
         renderProfiles(metrics.profile.available_profiles);
         document.getElementById("tableId").value = metrics.table_id;
         document.getElementById("variant").value = metrics.config.variant || metrics.variant || "european";
@@ -797,6 +858,7 @@ def render_dashboard_html() -> str:
         document.getElementById("maxActiveStrategies").value = metrics.config.max_active_strategies;
         document.getElementById("maxConfidenceCap").value = metrics.config.max_confidence_cap;
         document.getElementById("hybridModelEnabled").value = metrics.config.hybrid_model_enabled ? "true" : "false";
+        document.getElementById("neuralNetworkEnabled").value = metrics.config.neural_network_enabled ? "true" : "false";
         document.getElementById("datasetPath").value = metrics.dataset.path || "";
         document.getElementById("datasetRecording").value = metrics.dataset.enabled ? "true" : "false";
         document.getElementById("storagePath").textContent = metrics.profile.storage_path;
@@ -857,6 +919,7 @@ def render_dashboard_html() -> str:
             max_active_strategies: Number(document.getElementById("maxActiveStrategies").value),
             max_confidence_cap: Number(document.getElementById("maxConfidenceCap").value),
             hybrid_model_enabled: document.getElementById("hybridModelEnabled").value === "true",
+            neural_network_enabled: document.getElementById("neuralNetworkEnabled").value === "true",
             dataset_path: document.getElementById("datasetPath").value.trim() || null,
             dataset_recording: document.getElementById("datasetRecording").value === "true"
           })

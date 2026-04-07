@@ -11,6 +11,7 @@ from .analytics import build_statistics, clamp, validate_numbers
 from .constants import display_number, get_layout, normalize_variant
 from .dataset import JsonlDatasetRecorder, build_dataset_entry
 from .models import AnalysisReport, Recommendation, StrategyResult
+from .neural import TinyStrategyNetwork
 from .persistence import BaseTableProfileStore, TableProfileStore
 from .plugins import load_plugin_strategies
 from .risk import build_risk_advice, normalize_risk_policy
@@ -61,6 +62,7 @@ class RouletteEngine:
         strategy_selection_mode: str = "all",
         max_active_strategies: int = 4,
         hybrid_model_enabled: bool = False,
+        neural_network_enabled: bool = True,
         max_confidence_cap: float = 0.92,
         risk_policy: Mapping[str, Any] | None = None,
         dataset_path: str | None = None,
@@ -77,6 +79,9 @@ class RouletteEngine:
         self.strategy_selection_mode = strategy_selection_mode
         self.max_active_strategies = max(int(max_active_strategies), 1)
         self.hybrid_model_enabled = bool(hybrid_model_enabled)
+        self.neural_network_enabled = bool(neural_network_enabled)
+        self.neural_hidden_size = 8
+        self.neural_blend_ratio = 0.18
         self.max_confidence_cap = clamp(float(max_confidence_cap), 0.5, 0.99)
         self.risk_policy = normalize_risk_policy(risk_policy)
         self.dataset_path = dataset_path
@@ -86,6 +91,7 @@ class RouletteEngine:
         self.strategies: list[BaseStrategy] = []
         self.weights: dict[str, float] = {}
         self.metrics: dict[str, dict[str, float | int]] = {}
+        self.strategy_networks: dict[str, TinyStrategyNetwork] = {}
         self._pending_feedback: list[dict[str, Any]] = []
         self.created_at = _utcnow()
         self.updated_at = self.created_at
@@ -113,6 +119,7 @@ class RouletteEngine:
         self.weights[strategy.name] = 1.0
         self.metrics[strategy.name] = {"evaluations": 0, "hits": 0, "last_delta": 0.0, "coverage_sum": 0.0}
         self.calibration["strategies"][strategy.name] = self._empty_bucket_map()
+        self.strategy_networks[strategy.name] = self._fresh_strategy_network(strategy.name)
 
     def reset(self, *, keep_learning_state: bool = False) -> None:
         self.history = deque(maxlen=self.max_history)
@@ -129,6 +136,7 @@ class RouletteEngine:
                 self.weights[strategy.name] = 1.0
                 self.metrics[strategy.name] = {"evaluations": 0, "hits": 0, "last_delta": 0.0, "coverage_sum": 0.0}
                 self.calibration["strategies"][strategy.name] = self._empty_bucket_map()
+                self.strategy_networks[strategy.name] = self._fresh_strategy_network(strategy.name)
         else:
             for strategy in self.strategies:
                 self.calibration["strategies"][strategy.name] = self._empty_bucket_map()
@@ -204,6 +212,7 @@ class RouletteEngine:
         strategy_selection_mode: str | None = None,
         max_active_strategies: int | None = None,
         hybrid_model_enabled: bool | None = None,
+        neural_network_enabled: bool | None = None,
         max_confidence_cap: float | None = None,
         risk_policy: Mapping[str, Any] | None = None,
         dataset_path: str | None = None,
@@ -244,6 +253,9 @@ class RouletteEngine:
         if hybrid_model_enabled is not None:
             self.hybrid_model_enabled = hybrid_model_enabled
 
+        if neural_network_enabled is not None:
+            self.neural_network_enabled = neural_network_enabled
+
         if max_confidence_cap is not None:
             self.max_confidence_cap = clamp(float(max_confidence_cap), 0.5, 0.99)
 
@@ -259,6 +271,8 @@ class RouletteEngine:
             self.dataset_recording = True
 
         self.dataset_recorder = JsonlDatasetRecorder(self.dataset_path) if self.dataset_recording and self.dataset_path else None
+        for network in self.strategy_networks.values():
+            network.set_learning_rate(self._network_learning_rate())
 
         self._touch()
         self._auto_save()
@@ -392,6 +406,7 @@ class RouletteEngine:
             "strategy_selection_mode": self.strategy_selection_mode,
             "max_active_strategies": self.max_active_strategies,
             "hybrid_model_enabled": self.hybrid_model_enabled,
+            "neural_network_enabled": self.neural_network_enabled,
             "max_confidence_cap": round(self.max_confidence_cap, 4),
             "profile": {
                 "created_at": self.created_at,
@@ -402,6 +417,7 @@ class RouletteEngine:
             "learning": self._learning_state(),
             "runtime": self._runtime_summary(),
             "promotion": self._promotion_summary(),
+            "neural_network": self._neural_summary(),
             "risk_policy": self.risk_policy,
             "dataset": {
                 "enabled": self.dataset_recording,
@@ -426,6 +442,7 @@ class RouletteEngine:
                 "strategy_selection_mode": self.strategy_selection_mode,
                 "max_active_strategies": self.max_active_strategies,
                 "hybrid_model_enabled": self.hybrid_model_enabled,
+                "neural_network_enabled": self.neural_network_enabled,
                 "max_confidence_cap": round(self.max_confidence_cap, 4),
             },
             "profile": {
@@ -455,6 +472,7 @@ class RouletteEngine:
             "distribution": self._distribution_summary(),
             "streaks": self._streak_summary(),
             "benchmark": self._strategy_benchmark_rows(),
+            "neural": self._neural_summary(),
             "guardrails": {
                 "max_confidence_cap": round(self.max_confidence_cap, 4),
                 "risk_policy_enabled": self.risk_policy["enabled"],
@@ -573,6 +591,79 @@ class RouletteEngine:
             "last_numbers_display": statistics["last_numbers_display"],
         }
 
+    def _network_learning_rate(self) -> float:
+        return clamp(self.learning_rate * 0.35, 0.003, 0.04)
+
+    def _fresh_strategy_network(self, strategy_name: str) -> TinyStrategyNetwork:
+        return TinyStrategyNetwork.seeded(
+            input_size=13,
+            hidden_size=self.neural_hidden_size,
+            learning_rate=self._network_learning_rate(),
+            seed_source=f"{self.table_id}:{strategy_name}:{self.variant}",
+        )
+
+    def _neural_features(
+        self,
+        strategy_name: str,
+        *,
+        numbers: Sequence[int],
+        statistics: Mapping[str, Any],
+        raw_score: float,
+        coverage: float,
+    ) -> list[float]:
+        history_size = len(numbers)
+        metrics = self.metrics[strategy_name]
+        evaluations = int(metrics["evaluations"])
+        hit_rate = (int(metrics["hits"]) / evaluations) if evaluations else 0.5
+        avg_coverage = (float(metrics["coverage_sum"]) / evaluations) if evaluations else coverage
+        dominant_length = int(statistics["dominant_streak"]["length"]) if statistics.get("dominant_streak") else 0
+        zero_gap = statistics.get("zero_gap")
+        zero_gap_feature = 0.0 if zero_gap is None else 1.0 / (1.0 + float(zero_gap))
+        sector_balance = statistics.get("sector_balance", {})
+        sector_pressure = max((abs(float(item["pressure"])) for item in sector_balance.values()), default=0.0)
+        history_fill = history_size / max(self.max_history, 1)
+        return [
+            clamp(float(raw_score), 0.0, 1.0),
+            clamp(float(coverage), 0.0, 1.0),
+            clamp(self.weights[strategy_name] / 1.65, 0.0, 1.0),
+            clamp(hit_rate, 0.0, 1.0),
+            clamp(avg_coverage, 0.0, 1.0),
+            clamp(1.0 - self._estimated_strategy_calibration_error(strategy_name), 0.0, 1.0),
+            clamp(float(statistics.get("entropy", 0.0)), 0.0, 1.0),
+            clamp(float(statistics.get("zero_count", 0)) / max(history_size, 1), 0.0, 1.0),
+            clamp(zero_gap_feature, 0.0, 1.0),
+            clamp(dominant_length / 12, 0.0, 1.0),
+            clamp(float(statistics.get("neighbor_band", {}).get("recent_density", 0.0)), 0.0, 1.0),
+            clamp(sector_pressure, 0.0, 1.0),
+            clamp(history_fill, 0.0, 1.0),
+        ]
+
+    def _predict_neural_score(self, strategy_name: str, features: Sequence[float]) -> float:
+        network = self.strategy_networks[strategy_name]
+        return clamp(network.predict(features), 0.02, 0.98)
+
+    def _neural_summary(self) -> dict[str, Any]:
+        rows = []
+        for strategy in self.strategies:
+            summary = self.strategy_networks[strategy.name].summary()
+            rows.append({"strategy": strategy.name, **summary})
+        average_prediction = (
+            sum(float(row["last_prediction"]) for row in rows) / len(rows)
+            if rows
+            else 0.0
+        )
+        total_training_steps = sum(int(row["training_steps"]) for row in rows)
+        trained_strategies = sum(1 for row in rows if int(row["training_steps"]) > 0)
+        return {
+            "enabled": self.neural_network_enabled,
+            "blend_ratio": round(self.neural_blend_ratio, 4),
+            "hidden_size": self.neural_hidden_size,
+            "total_training_steps": total_training_steps,
+            "trained_strategies": trained_strategies,
+            "average_prediction": round(average_prediction, 4),
+            "strategies": rows,
+        }
+
     def _append_decision_log(
         self,
         recommendations: Sequence[Recommendation],
@@ -616,6 +707,9 @@ class RouletteEngine:
             self.metrics[strategy_name]["coverage_sum"] += coverage
 
             self._update_calibration(strategy_name=strategy_name, confidence=confidence, hit=bool(hit))
+            neural_features = item.get("neural_features", [])
+            if neural_features:
+                self.strategy_networks[strategy_name].train(neural_features, hit)
 
             if item["rank"] == 0:
                 top_strategy = strategy_name
@@ -640,6 +734,7 @@ class RouletteEngine:
         statistics = build_statistics(numbers, variant=self.variant)
         strategy_results: list[StrategyResult] = []
         all_recommendations: list[Recommendation] = []
+        recommendation_features: list[list[float]] = []
         active_strategies = self._active_strategies()
 
         for strategy in active_strategies:
@@ -649,12 +744,30 @@ class RouletteEngine:
             self._register_strategy_processing(strategy.name, strategy_elapsed_ms)
             strategy_results.append(result)
             best = result.best()
-            weighted_score = clamp(
+            base_weighted_score = clamp(
                 best.score
                 * clamp(self.weights[strategy.name], 0.7, 1.3)
                 * self._hybrid_multiplier(strategy.name),
                 0.0,
                 self.max_confidence_cap,
+            )
+            neural_features = self._neural_features(
+                strategy.name,
+                numbers=numbers,
+                statistics=statistics,
+                raw_score=best.score,
+                coverage=best.coverage,
+            )
+            neural_score = self._predict_neural_score(strategy.name, neural_features)
+            weighted_score = (
+                clamp(
+                    (base_weighted_score * (1.0 - self.neural_blend_ratio))
+                    + (neural_score * self.neural_blend_ratio),
+                    0.0,
+                    self.max_confidence_cap,
+                )
+                if self.neural_network_enabled
+                else base_weighted_score
             )
             all_recommendations.append(
                 Recommendation(
@@ -670,10 +783,18 @@ class RouletteEngine:
                     rationale=best.rationale,
                     weight=self.weights[strategy.name],
                     tags=best.tags,
+                    neural_score=neural_score,
                 )
             )
+            recommendation_features.append(neural_features)
 
-        all_recommendations.sort(key=lambda item: item.weighted_score, reverse=True)
+        ranked_pairs = sorted(
+            zip(all_recommendations, recommendation_features),
+            key=lambda item: item[0].weighted_score,
+            reverse=True,
+        )
+        all_recommendations = [item[0] for item in ranked_pairs]
+        recommendation_features = [item[1] for item in ranked_pairs]
         strong_recommendations = tuple(item for item in all_recommendations if item.weighted_score >= minimum_confidence)
         selected_recommendations = strong_recommendations or tuple(all_recommendations[: min(3, len(all_recommendations))])
         risk_advice = build_risk_advice(
@@ -689,6 +810,7 @@ class RouletteEngine:
             "active_strategy_count": len(active_strategies),
             "configured_strategy_count": len(self.strategies),
         }
+        statistics["neural_network"] = self._neural_summary()
         statistics["risk_advice"] = risk_advice
 
         if track_feedback:
@@ -702,11 +824,13 @@ class RouletteEngine:
                     "label": recommendation.label,
                     "category": recommendation.category,
                     "weight": recommendation.weight,
+                    "neural_score": recommendation.neural_score,
+                    "neural_features": neural_features,
                     "members_display": [display_number(number) for number in recommendation.members],
                     "history_snapshot": list(history_snapshot),
                     "risk_advice": dict(risk_advice),
                 }
-                for rank, recommendation in enumerate(all_recommendations)
+                for rank, (recommendation, neural_features) in enumerate(zip(all_recommendations, recommendation_features))
             ]
             self._append_decision_log(
                 selected_recommendations,
@@ -833,6 +957,7 @@ class RouletteEngine:
             evaluations = int(metrics["evaluations"])
             hits = int(metrics["hits"])
             hit_rate = round(hits / evaluations, 4) if evaluations else 0.0
+            neural_summary = self.strategy_networks[strategy.name].summary()
             state[strategy.name] = {
                 "weight": round(self.weights[strategy.name], 4),
                 "evaluations": evaluations,
@@ -840,6 +965,9 @@ class RouletteEngine:
                 "hit_rate": hit_rate,
                 "avg_coverage": round((float(metrics["coverage_sum"]) / evaluations), 4) if evaluations else 0.0,
                 "last_delta": round(float(metrics["last_delta"]), 4),
+                "neural_training_steps": int(neural_summary["training_steps"]),
+                "neural_last_prediction": round(float(neural_summary["last_prediction"]), 4),
+                "neural_last_loss": round(float(neural_summary["last_loss"]), 4),
             }
         return state
 
@@ -876,6 +1004,7 @@ class RouletteEngine:
             "strategy_selection_mode": self.strategy_selection_mode,
             "max_active_strategies": self.max_active_strategies,
             "hybrid_model_enabled": self.hybrid_model_enabled,
+            "neural_network_enabled": self.neural_network_enabled,
             "max_confidence_cap": self.max_confidence_cap,
             "risk_policy": self.risk_policy,
             "dataset_path": self.dataset_path,
@@ -888,6 +1017,7 @@ class RouletteEngine:
                 {
                     **item,
                     "members": list(item["members"]),
+                    "neural_features": list(item.get("neural_features", [])),
                 }
                 for item in self._pending_feedback
             ],
@@ -895,6 +1025,10 @@ class RouletteEngine:
             "calibration": self.calibration,
             "promotion_history": self.promotion_history,
             "decision_log": self.decision_log,
+            "strategy_networks": {
+                strategy_name: network.to_payload()
+                for strategy_name, network in self.strategy_networks.items()
+            },
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -907,6 +1041,7 @@ class RouletteEngine:
         self.strategy_selection_mode = payload.get("strategy_selection_mode", self.strategy_selection_mode)
         self.max_active_strategies = max(int(payload.get("max_active_strategies", self.max_active_strategies)), 1)
         self.hybrid_model_enabled = bool(payload.get("hybrid_model_enabled", self.hybrid_model_enabled))
+        self.neural_network_enabled = bool(payload.get("neural_network_enabled", self.neural_network_enabled))
         self.max_confidence_cap = clamp(float(payload.get("max_confidence_cap", self.max_confidence_cap)), 0.5, 0.99)
         self.risk_policy = normalize_risk_policy(payload.get("risk_policy", self.risk_policy))
         self.dataset_path = payload.get("dataset_path", self.dataset_path)
@@ -922,6 +1057,16 @@ class RouletteEngine:
             strategy.name: float(payload.get("weights", {}).get(strategy.name, 1.0))
             for strategy in self.strategies
         }
+        stored_networks = payload.get("strategy_networks", {})
+        self.strategy_networks = {
+            strategy.name: TinyStrategyNetwork.from_payload(
+                stored_networks.get(strategy.name),
+                fallback=self._fresh_strategy_network(strategy.name),
+            )
+            for strategy in self.strategies
+        }
+        for network in self.strategy_networks.values():
+            network.set_learning_rate(self._network_learning_rate())
         self.metrics = {
             strategy.name: {
                 "evaluations": int(payload.get("metrics", {}).get(strategy.name, {}).get("evaluations", 0)),
@@ -938,6 +1083,8 @@ class RouletteEngine:
                 "coverage": float(item.get("coverage", 0.0)),
                 "weighted_score": float(item.get("weighted_score", 0.0)),
                 "rank": int(item.get("rank", 0)),
+                "neural_features": [float(value) for value in item.get("neural_features", [])],
+                "neural_score": float(item["neural_score"]) if item.get("neural_score") is not None else None,
             }
             for item in payload.get("pending_feedback", [])
         ]

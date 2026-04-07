@@ -6,6 +6,7 @@ from .engine import RouletteEngine
 from .exporters import export_metrics_csv, export_metrics_json, export_metrics_prometheus
 from .lab import run_laboratory
 from .models import AnalysisReport, BetCandidate, Recommendation, StrategyResult
+from .neural import TinyStrategyNetwork
 from .persistence import (
     BaseTableProfileStore,
     JsonTableProfileStore,
@@ -28,6 +29,7 @@ __all__ = [
     "SQLiteTableProfileStore",
     "StrategyResult",
     "TableProfileStore",
+    "TinyStrategyNetwork",
     "calibrate_strategy_weights",
     "create_profile_store",
     "default_strategies",

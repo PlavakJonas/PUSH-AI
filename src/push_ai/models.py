@@ -68,6 +68,7 @@ class Recommendation:
     rationale: str
     weight: float
     tags: tuple[str, ...] = ()
+    neural_score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -83,6 +84,7 @@ class Recommendation:
             "rationale": self.rationale,
             "weight": _round(self.weight),
             "tags": list(self.tags),
+            "neural_score": _round(self.neural_score) if self.neural_score is not None else None,
         }
 
 
@@ -143,4 +145,3 @@ class AnalysisReport:
             "learning_state": self.learning_state,
             "disclaimer": self.disclaimer,
         }
-

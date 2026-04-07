@@ -31,6 +31,7 @@ def test_analyze_endpoint(tmp_path):
     payload = response.json()
     assert payload["recommendations"]
     assert payload["history_size"] == 10
+    assert payload["recommendations"][0]["neural_score"] is not None
 
 
 def test_session_flow_and_metrics(tmp_path):
@@ -84,6 +85,7 @@ def test_config_update_endpoint(tmp_path):
             "strategy_selection_mode": "adaptive",
             "max_active_strategies": 3,
             "hybrid_model_enabled": True,
+            "neural_network_enabled": False,
             "max_confidence_cap": 0.9,
         },
     )
@@ -94,6 +96,7 @@ def test_config_update_endpoint(tmp_path):
     assert payload["max_history"] == 128
     assert payload["strategy_selection_mode"] == "adaptive"
     assert payload["hybrid_model_enabled"] is True
+    assert payload["neural_network_enabled"] is False
 
 
 def test_calibration_endpoint_and_apply(tmp_path):

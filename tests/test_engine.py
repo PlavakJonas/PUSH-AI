@@ -111,6 +111,27 @@ def test_profile_persistence_roundtrip(tmp_path):
     assert snapshot["promotion"]["summary"]["count"] == 1
 
 
+def test_neural_network_trains_and_persists(tmp_path):
+    store = TableProfileStore(tmp_path)
+    engine = RouletteEngine(store=store, table_id="Mesa Neural")
+    engine.seed([32, 15, 19, 4, 21, 2, 25, 17, 34, 6], replace=True)
+    report = engine.analyze_current(minimum_confidence=0.0)
+    top_strategy = report.recommendations[0].strategy
+
+    assert report.recommendations[0].neural_score is not None
+
+    engine.record_spin(report.recommendations[0].members[0])
+    snapshot = engine.snapshot_state()
+
+    assert snapshot["neural_network"]["enabled"] is True
+    assert snapshot["learning"][top_strategy]["neural_training_steps"] >= 1
+
+    reloaded = RouletteEngine(store=store, table_id="mesa-neural")
+    reloaded_snapshot = reloaded.snapshot_state()
+
+    assert reloaded_snapshot["learning"][top_strategy]["neural_training_steps"] >= 1
+
+
 def test_sqlite_profile_store_roundtrip(tmp_path):
     store = SQLiteTableProfileStore(tmp_path / "push_ai_profiles.db")
     engine = RouletteEngine(store=store, table_id="Mesa SQLite")
